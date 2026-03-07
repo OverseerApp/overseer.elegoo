@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Version>1.0.0</Version>
+    <Authors>Overseer</Authors>
+    <Description>Elegoo machine provider plugin for Overseer</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Overseer.Server.Integration" Version="1.1.1" />
+    <PackageReference Include="log4net" Version="3.0.1" />
+  </ItemGroup>
+</Project>
