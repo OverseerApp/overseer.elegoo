@@ -1,0 +1,20 @@
+{
+  "cSpell.words": [
+    "Elegoo",
+    "Mainboard"
+  ],
+  "editor.formatOnSave": true,
+  "editor.formatOnPaste": true,
+  "editor.rulers": [150],   
+  "editor.tabSize": 2,  
+  "[csharp]": {
+    "editor.codeActionsOnSave": ["source.organizeImports"],
+    "editor.defaultFormatter": "csharpier.csharpier-vscode",
+    "editor.detectIndentation": false,
+    "editor.insertSpaces": true,
+    "editor.tabSize": 2
+  },
+  "[xml]": {
+    "editor.defaultFormatter": "csharpier.csharpier-vscode"
+  }, 
+}

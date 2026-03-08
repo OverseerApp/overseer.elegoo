@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Overseer.Elegoo/Overseer.Elegoo.csproj" />
+  <Project Path="Overseer.Elegoo.IntegrationTests/Overseer.Elegoo.IntegrationTests.csproj" />
+</Solution>
