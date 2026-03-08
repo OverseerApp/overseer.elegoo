@@ -14,7 +14,7 @@ on:
 env:
   DOTNET_VERSION: "10.0.x"
   PROJECT_PATH: "src/Overseer.Elegoo/Overseer.Elegoo.csproj"
-  SOLUTION_PATH: "src/Overseer.Elegoo.sln"
+  SOLUTION_PATH: "src/Overseer.Elegoo.slnx"
 
 permissions:
   contents: write
