@@ -9,7 +9,7 @@ using Timer = System.Timers.Timer;
 
 namespace Overseer.Elegoo;
 
-public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDisposable
+public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>
 {
   static readonly ILog Log = LogManager.GetLogger(typeof(ElegooMachineProvider));
 
@@ -17,7 +17,6 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDi
   const int PauseCommand = 129;
   const int ResumeCommand = 131;
   const int CancelCommand = 130;
-  const int PrinterCommands = 403;
   const int EnableCameraCommand = 386;
 
   public event EventHandler<MachineStatusEventArgs>? StatusUpdated;
@@ -29,6 +28,7 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDi
   MachineStatus? _lastStatus;
   DateTime? _lastStatusUpdate;
   readonly object _statusLock = new();
+  readonly SemaphoreSlim _connectionSemaphore = new(1, 1);
 
   public Task PauseJob()
   {
@@ -59,11 +59,29 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDi
     Task.Run(Connect);
   }
 
-  public void Stop()
+  public async void Stop()
   {
     _timer?.Dispose();
     _timer = null;
     _cancellationTokenSource?.Cancel();
+
+    if (_webSocket is { State: WebSocketState.Open or WebSocketState.CloseReceived })
+    {
+      try
+      {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Stopping", timeout.Token);
+      }
+      catch (Exception ex)
+      {
+        Log.Error("Failed to gracefully close WebSocket", ex);
+      }
+    }
+
+    _webSocket?.Dispose();
+    _webSocket = null;
+    _cancellationTokenSource?.Dispose();
+    _cancellationTokenSource = null;
   }
 
   async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
@@ -91,8 +109,6 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDi
 
     if (_webSocket == null || _webSocket.State != WebSocketState.Open)
     {
-      _webSocket?.Dispose();
-      _webSocket = null;
       await Connect();
     }
   }
@@ -102,16 +118,24 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDi
     if (_machine is null)
       return;
 
-    if (_webSocket != null && _webSocket.State == WebSocketState.Open)
+    if (!await _connectionSemaphore.WaitAsync(0))
       return;
 
-    _cancellationTokenSource?.Cancel();
-    _cancellationTokenSource = new CancellationTokenSource();
-
-    _webSocket = new ClientWebSocket();
     try
     {
-      var webSocketUri = GetWebSocketUri();
+      if (_webSocket != null && _webSocket.State == WebSocketState.Open)
+        return;
+
+      _cancellationTokenSource?.Cancel();
+      _cancellationTokenSource = new CancellationTokenSource();
+
+      _webSocket?.Dispose();
+      _webSocket = new ClientWebSocket();
+
+      var webSocketUri = _machine?.WebSocketUri;
+      if (webSocketUri == null)
+        return;
+
       await _webSocket.ConnectAsync(webSocketUri, _cancellationTokenSource.Token);
       await OnConnected();
       await ReceiveLoop();
@@ -122,11 +146,10 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDi
       _webSocket = null;
       Log.Error("WebSocket connection failed", ex);
     }
-  }
-
-  Uri GetWebSocketUri()
-  {
-    return new UriBuilder(_machine!.IpAddress!) { Port = 3030, Path = "/websocket", Scheme = "ws" }.Uri;
+    finally
+    {
+      _connectionSemaphore.Release();
+    }
   }
 
   async Task OnConnected()
@@ -215,8 +238,8 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDi
       status.Progress = message.Status.PrintInfo?.Progress ?? 0;
       var totalTicks = message.Status.PrintInfo?.TotalTicks ?? 0;
       var currentTicks = message.Status.PrintInfo?.CurrentTicks ?? 0;
-      status.EstimatedTimeRemaining = (int)(totalTicks - currentTicks);
-      status.ElapsedJobTime = (int)(message.Status.PrintInfo?.CurrentTicks ?? 0);
+      status.EstimatedTimeRemaining = (int)Math.Max(0, totalTicks - currentTicks);
+      status.ElapsedJobTime = (int)currentTicks;
     }
 
     lock (_statusLock)
@@ -229,11 +252,6 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDi
     }
 
     StatusUpdated?.Invoke(this, new MachineStatusEventArgs(status));
-  }
-
-  Task SendCommand(object data)
-  {
-    return SendCommand(PrinterCommands, data);
   }
 
   Task SendCommand(int command)
@@ -290,13 +308,5 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>, IDi
     {
       Log.Error($"Failed to send message: {message}", ex);
     }
-  }
-
-  public void Dispose()
-  {
-    _timer?.Dispose();
-    _cancellationTokenSource?.Cancel();
-    _cancellationTokenSource?.Dispose();
-    _webSocket?.Dispose();
   }
 }

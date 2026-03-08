@@ -1,3 +1,4 @@
+using System.Net;
 using Overseer.Server.Integration.Common;
 using Overseer.Server.Integration.Machines;
 
@@ -14,9 +15,21 @@ public class ElegooMachineConfigurationProvider : IMachineConfigurationProvider<
       throw new OverseerException("invalid_request");
     }
 
+    if (!IPAddress.TryParse(updatedMachine.IpAddress, out _))
+    {
+      throw new OverseerException("invalid_request", "The IP address is not valid.");
+    }
+
     // Fixed webcam URL and orientation
-    updatedMachine.WebcamUrl = new UriBuilder(updatedMachine.IpAddress) { Port = 3031, Path = "/video", Scheme = "http" }.Uri.ToString();
+    updatedMachine.WebcamUrl = new UriBuilder(updatedMachine.IpAddress)
+    {
+      Port = 3031,
+      Path = "/video",
+      Scheme = "http",
+    }.Uri.ToString();
     updatedMachine.WebcamOrientation = MachineWebcamOrientation.Default;
+
+    updatedMachine.Url = new UriBuilder(updatedMachine.IpAddress) { Port = 3030, Scheme = "http" }.Uri.ToString();
 
     // One bed heater (index 0), one nozzle heater (index 1), and one extruder (index 0)
     // Currently only supports the Centauri machine, but may work with other single extruder Elegoo machines
