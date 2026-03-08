@@ -29,7 +29,7 @@ public class ElegooMachineConfigurationProvider : IMachineConfigurationProvider<
     }.Uri.ToString();
     updatedMachine.WebcamOrientation = MachineWebcamOrientation.Default;
 
-    updatedMachine.Url = new UriBuilder(updatedMachine.IpAddress) { Port = 3030, Scheme = "http" }.Uri.ToString();
+    updatedMachine.Url = new UriBuilder(updatedMachine.IpAddress) { Scheme = "http" }.Uri.ToString();
 
     // One bed heater (index 0), one nozzle heater (index 1), and one extruder (index 0)
     // Currently only supports the Centauri machine, but may work with other single extruder Elegoo machines
