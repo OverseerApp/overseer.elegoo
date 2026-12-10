@@ -1,0 +1,16 @@
+{
+  "id": "overseer.elegoo",
+  "name": "Elegoo",
+  "author": "Overseer",
+  "description": "Elegoo Centauri integration for Overseer.",
+  "license": "AGPL-3.0",
+  "githubRepository": "https://github.com/OverseerApp/overseer.elegoo",
+  "version": "1.0.0",
+  "entry": "Overseer.Elegoo.dll",
+  "entryType": "Overseer.Elegoo.ElegooPlugin",
+  "capabilities": "MachineProvider",
+  "contract": {
+    "min": "2.0.0",
+    "max": "2"
+  }
+}

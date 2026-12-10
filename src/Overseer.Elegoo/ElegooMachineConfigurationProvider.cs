@@ -4,9 +4,11 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.Elegoo;
 
-public class ElegooMachineConfigurationProvider : IMachineConfigurationProvider<ElegooMachine>
+public class ElegooMachineConfigurationProvider : IMachineConfigurationProvider
 {
-  public Task<ElegooMachine> Configure(Machine machine)
+  public string MachineType => "Elegoo";
+
+  public Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
   {
     var updatedMachine = new ElegooMachine(machine);
 
@@ -40,6 +42,6 @@ public class ElegooMachineConfigurationProvider : IMachineConfigurationProvider<
       new MachineTool(MachineToolType.Extruder, 0),
     ];
 
-    return Task.FromResult(updatedMachine);
+    return Task.FromResult<Machine>(updatedMachine);
   }
 }

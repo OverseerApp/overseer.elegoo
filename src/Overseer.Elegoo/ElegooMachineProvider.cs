@@ -9,7 +9,13 @@ using Timer = System.Timers.Timer;
 
 namespace Overseer.Elegoo;
 
-public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>
+/// <summary>
+/// Talks to the Elegoo Centauri websocket protocol and reports printer status.
+///
+/// One instance per configured machine. All timers and sockets are torn down by
+/// <see cref="StopAsync"/>, and no exception is allowed to escape into the host.
+/// </summary>
+public sealed class ElegooMachineProvider : IMachineProvider
 {
   static readonly ILog Log = LogManager.GetLogger(typeof(ElegooMachineProvider));
 
@@ -19,50 +25,52 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>
   const int CancelCommand = 130;
   const int EnableCameraCommand = 386;
 
-  public event EventHandler<MachineStatusEventArgs>? StatusUpdated;
-
   ElegooMachine? _machine;
   Timer? _timer;
   ClientWebSocket? _webSocket;
   CancellationTokenSource? _cancellationTokenSource;
+  IMachineStatusSink? _sink;
   MachineStatus? _lastStatus;
   DateTime? _lastStatusUpdate;
   readonly object _statusLock = new();
   readonly SemaphoreSlim _connectionSemaphore = new(1, 1);
+  bool _stopped = true;
 
-  public Task PauseJob()
-  {
-    return SendCommand(PauseCommand);
-  }
+  public string MachineType => "Elegoo";
 
-  public Task ResumeJob()
-  {
-    return SendCommand(ResumeCommand);
-  }
+  public ValueTask PauseJobAsync(CancellationToken cancellationToken = default) => new(SendCommand(PauseCommand));
 
-  public Task CancelJob()
-  {
-    return SendCommand(CancelCommand);
-  }
+  public ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) => new(SendCommand(ResumeCommand));
 
-  public void Start<TMachine>(int interval, TMachine machine)
-    where TMachine : Machine, new()
+  public ValueTask CancelJobAsync(CancellationToken cancellationToken = default) => new(SendCommand(CancelCommand));
+
+  public ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
+    ArgumentNullException.ThrowIfNull(machine);
+    ArgumentNullException.ThrowIfNull(sink);
+
     _machine = machine as ElegooMachine ?? new ElegooMachine(machine);
+    _sink = sink;
 
-    _timer?.Dispose();
-    _timer = new Timer(interval);
+    StopTimer();
+    _timer = new Timer(intervalMs) { AutoReset = true };
     _timer.Elapsed += OnTimerElapsed;
-    _timer.AutoReset = true;
     _timer.Start();
 
-    Task.Run(Connect);
+    _stopped = false;
+    _ = Connect();
+
+    return ValueTask.CompletedTask;
   }
 
-  public async void Stop()
+  public async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
-    _timer?.Dispose();
-    _timer = null;
+    if (_stopped)
+      return;
+
+    _stopped = true;
+    StopTimer();
+
     _cancellationTokenSource?.Cancel();
 
     if (_webSocket is { State: WebSocketState.Open or WebSocketState.CloseReceived })
@@ -82,40 +90,62 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>
     _webSocket = null;
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = null;
+    _sink = null;
+  }
+
+  public async ValueTask DisposeAsync() => await StopAsync();
+
+  void StopTimer()
+  {
+    if (_timer is null)
+      return;
+
+    _timer.Elapsed -= OnTimerElapsed;
+    _timer.Dispose();
+    _timer = null;
   }
 
   async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
   {
-    bool shouldResend = false;
-    MachineStatus? statusToResend = null;
-
-    lock (_statusLock)
+    try
     {
-      if (
-        _lastStatus != null
-        && _lastStatusUpdate.HasValue
-        && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds <= (_timer?.Interval ?? 0)
-      )
+      bool shouldResend = false;
+      MachineStatus? statusToResend = null;
+
+      lock (_statusLock)
       {
-        shouldResend = true;
-        statusToResend = _lastStatus;
+        if (
+          _lastStatus != null
+          && _lastStatusUpdate.HasValue
+          && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds <= (_timer?.Interval ?? 0)
+        )
+        {
+          shouldResend = true;
+          statusToResend = _lastStatus;
+        }
+      }
+
+      if (shouldResend && statusToResend != null)
+      {
+        await PublishAsync(statusToResend);
+      }
+
+      if (_webSocket == null || _webSocket.State != WebSocketState.Open)
+      {
+        await Connect();
       }
     }
-
-    if (shouldResend && statusToResend != null)
+    catch (Exception ex)
     {
-      StatusUpdated?.Invoke(this, new MachineStatusEventArgs(statusToResend));
-    }
-
-    if (_webSocket == null || _webSocket.State != WebSocketState.Open)
-    {
-      await Connect();
+      // This callback is the one place an exception could still escape into the host, so swallow it
+      // and let the next tick retry.
+      Log.Error("Elegoo timer tick failed", ex);
     }
   }
 
   async Task Connect()
   {
-    if (_machine is null)
+    if (_machine is null || _stopped)
       return;
 
     if (!await _connectionSemaphore.WaitAsync(0))
@@ -177,11 +207,11 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>
       } while (!receiveResult.EndOfMessage);
 
       var messageText = Encoding.UTF8.GetString(ms.ToArray());
-      HandleIncomingMessage(messageText);
+      await HandleIncomingMessage(messageText);
     }
   }
 
-  void HandleIncomingMessage(string messageText)
+  async Task HandleIncomingMessage(string messageText)
   {
     if (string.IsNullOrWhiteSpace(messageText))
       return;
@@ -196,12 +226,12 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>
       Log.Error($"Failed to deserialize message: {messageText}", ex);
     }
 
-    if (message?.Status == null)
+    if (message?.Status == null || _machine is null)
       return;
 
     var status = new MachineStatus
     {
-      MachineId = _machine!.Id,
+      MachineId = _machine.Id,
       State = message.Status.PrintInfo?.Status switch
       {
         (int)ElegooMachineState.Printing => MachineState.Operational,
@@ -235,11 +265,14 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>
 
     if (status.State != MachineState.Idle)
     {
-      status.Progress = message.Status.PrintInfo?.Progress ?? 0;
       var totalTicks = message.Status.PrintInfo?.TotalTicks ?? 0;
       var currentTicks = message.Status.PrintInfo?.CurrentTicks ?? 0;
-      status.EstimatedTimeRemaining = (int)Math.Max(0, totalTicks - currentTicks);
-      status.ElapsedJobTime = (int)currentTicks;
+      status = status with
+      {
+        Progress = message.Status.PrintInfo?.Progress ?? 0,
+        EstimatedTimeRemaining = (int)Math.Max(0, totalTicks - currentTicks),
+        ElapsedJobTime = (int)currentTicks,
+      };
     }
 
     lock (_statusLock)
@@ -251,7 +284,23 @@ public sealed class ElegooMachineProvider : IMachineProvider<ElegooMachine>
       _lastStatus = status;
     }
 
-    StatusUpdated?.Invoke(this, new MachineStatusEventArgs(status));
+    await PublishAsync(status);
+  }
+
+  async Task PublishAsync(MachineStatus status)
+  {
+    var sink = _sink;
+    if (sink is null)
+      return;
+
+    try
+    {
+      await sink.PublishAsync(status);
+    }
+    catch
+    {
+      // A failed publish must not break the receive loop; the next tick re-emits.
+    }
   }
 
   Task SendCommand(int command)
