@@ -23,26 +23,18 @@ public class ElegooIntegrationTests
 
   private static async Task<MachineStatus> GetStatusAsync(ElegooMachineProvider provider, ElegooMachine machine)
   {
-    var tcs = new TaskCompletionSource<MachineStatus>();
+    var sink = new CollectingStatusSink();
 
-    provider.StatusUpdated += (s, e) =>
+    await provider.StartAsync(machine, 1000, sink);
+
+    try
     {
-      tcs.TrySetResult(e.Status);
-    };
-
-    provider.Start(1000, machine);
-
-    var delayTask = Task.Delay(TimeSpan.FromSeconds(15));
-    var completedTask = await Task.WhenAny(tcs.Task, delayTask);
-
-    provider.Stop();
-
-    if (completedTask == delayTask)
-    {
-      throw new TimeoutException("Timed out waiting for status update.");
+      return await sink.WaitForStatusAsync(TimeSpan.FromSeconds(15));
     }
-
-    return await tcs.Task;
+    finally
+    {
+      await provider.StopAsync();
+    }
   }
 
   [Fact]
@@ -50,7 +42,7 @@ public class ElegooIntegrationTests
   {
     // Setup: Elegoo printer should be connected but not printing.
     var machine = CreateMachine();
-    var provider = new ElegooMachineProvider();
+    await using var provider = new ElegooMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 
@@ -62,7 +54,7 @@ public class ElegooIntegrationTests
   {
     // Setup: Elegoo printer should be actively printing a job.
     var machine = CreateMachine();
-    var provider = new ElegooMachineProvider();
+    await using var provider = new ElegooMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 
