@@ -30,6 +30,11 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
   ClientWebSocket? _webSocket;
   CancellationTokenSource? _cancellationTokenSource;
   Task _connectionTask = Task.CompletedTask;
+
+  // Guards _connectionTask and the "a loop is already running" flag so a reconnect launched from the
+  // timer cannot overwrite the task StopAsync needs to await.
+  readonly object _connectionLock = new();
+  bool _connectionRunning;
   IMachineStatusSink? _sink;
   MachineStatus? _lastStatus;
   DateTime? _lastStatusUpdate;
@@ -60,9 +65,38 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
     _timer.Start();
 
     _stopped = false;
-    _connectionTask = Connect();
+    StartConnection();
 
     return ValueTask.CompletedTask;
+  }
+
+  // Launches a connection loop and records it, so StopAsync can await whichever loop is currently
+  // active rather than only the one started by StartAsync.
+  void StartConnection()
+  {
+    lock (_connectionLock)
+    {
+      if (_connectionRunning)
+        return;
+
+      _connectionRunning = true;
+      _connectionTask = ConnectionAsync();
+    }
+  }
+
+  async Task ConnectionAsync()
+  {
+    try
+    {
+      await Connect();
+    }
+    finally
+    {
+      lock (_connectionLock)
+      {
+        _connectionRunning = false;
+      }
+    }
   }
 
   public async ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -91,9 +125,15 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
     // Await the connection/receive loop before releasing its resources. Otherwise a publication still
     // suspended on the sink survives shutdown, keeps the connection semaphore held, and blocks the
     // next start from reconnecting.
+    Task connectionTask;
+    lock (_connectionLock)
+    {
+      connectionTask = _connectionTask;
+    }
+
     try
     {
-      await _connectionTask;
+      await connectionTask;
     }
     catch (OperationCanceledException)
     {
@@ -104,7 +144,10 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
     }
     finally
     {
-      _connectionTask = Task.CompletedTask;
+      lock (_connectionLock)
+      {
+        _connectionTask = Task.CompletedTask;
+      }
     }
 
     _webSocket?.Dispose();
@@ -158,14 +201,16 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
 
         lock (_statusLock)
         {
-          if (published)
+          // Only clear the retry flag if this snapshot is still the current one. A slow publication of
+          // an older status must not mark a newer, still-unpublished status as delivered.
+          if (published && ReferenceEquals(statusToResend, _lastStatus))
             _republishPending = false;
         }
       }
 
       if (_webSocket == null || _webSocket.State != WebSocketState.Open)
       {
-        await Connect();
+        StartConnection();
       }
     }
     catch (Exception ex)
@@ -323,7 +368,7 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
 
     lock (_statusLock)
     {
-      if (published)
+      if (published && ReferenceEquals(status, _lastStatus))
         _republishPending = false;
     }
   }
