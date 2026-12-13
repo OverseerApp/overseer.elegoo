@@ -2,8 +2,8 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Timers;
-using log4net;
 using Overseer.Elegoo.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 using Timer = System.Timers.Timer;
 
@@ -15,9 +15,9 @@ namespace Overseer.Elegoo;
 /// One instance per configured machine. All timers and sockets are torn down by
 /// <see cref="StopAsync"/>, and no exception is allowed to escape into the host.
 /// </summary>
-public sealed class ElegooMachineProvider : IMachineProvider
+public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
 {
-  static readonly ILog Log = LogManager.GetLogger(typeof(ElegooMachineProvider));
+  readonly IPluginLogger _log = log;
 
   const int PingCommand = 0;
   const int PauseCommand = 129;
@@ -82,7 +82,7 @@ public sealed class ElegooMachineProvider : IMachineProvider
       }
       catch (Exception ex)
       {
-        Log.Error("Failed to gracefully close WebSocket", ex);
+        _log.Error("Failed to gracefully close WebSocket", ex);
       }
     }
 
@@ -139,7 +139,7 @@ public sealed class ElegooMachineProvider : IMachineProvider
     {
       // This callback is the one place an exception could still escape into the host, so swallow it
       // and let the next tick retry.
-      Log.Error("Elegoo timer tick failed", ex);
+      _log.Error("Elegoo timer tick failed", ex);
     }
   }
 
@@ -174,7 +174,7 @@ public sealed class ElegooMachineProvider : IMachineProvider
     {
       _webSocket?.Dispose();
       _webSocket = null;
-      Log.Error("WebSocket connection failed", ex);
+      _log.Error("WebSocket connection failed", ex);
     }
     finally
     {
@@ -223,7 +223,7 @@ public sealed class ElegooMachineProvider : IMachineProvider
     }
     catch (Exception ex)
     {
-      Log.Error($"Failed to deserialize message: {messageText}", ex);
+      _log.Error($"Failed to deserialize message: {messageText}", ex);
     }
 
     if (message?.Status == null || _machine is null)
@@ -355,7 +355,7 @@ public sealed class ElegooMachineProvider : IMachineProvider
     }
     catch (Exception ex)
     {
-      Log.Error($"Failed to send message: {message}", ex);
+      _log.Error($"Failed to send message: {message}", ex);
     }
   }
 }

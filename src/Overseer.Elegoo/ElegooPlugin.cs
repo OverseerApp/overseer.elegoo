@@ -29,7 +29,7 @@ public sealed class ElegooPlugin : IOverseerPlugin
   public IReadOnlyList<MachineTypeDescriptor> GetMachineTypes() => MachineTypeDescriptorBuilder.FromAssembly(GetType().Assembly);
 
   public IMachineProvider? CreateProvider(string machineType) =>
-    machineType == "Elegoo" ? new ElegooMachineProvider() : null;
+    machineType == "Elegoo" ? new ElegooMachineProvider(_context.Logs) : null;
 
   public IMachineConfigurationProvider? CreateConfigurationProvider(string machineType) =>
     machineType == "Elegoo" ? new ElegooMachineConfigurationProvider() : null;

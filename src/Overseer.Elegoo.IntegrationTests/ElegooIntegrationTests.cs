@@ -42,7 +42,7 @@ public class ElegooIntegrationTests
   {
     // Setup: Elegoo printer should be connected but not printing.
     var machine = CreateMachine();
-    await using var provider = new ElegooMachineProvider();
+    await using var provider = new ElegooMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 
@@ -54,7 +54,7 @@ public class ElegooIntegrationTests
   {
     // Setup: Elegoo printer should be actively printing a job.
     var machine = CreateMachine();
-    await using var provider = new ElegooMachineProvider();
+    await using var provider = new ElegooMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 
