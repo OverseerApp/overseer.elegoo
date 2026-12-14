@@ -269,12 +269,18 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
       await _webSocket.ConnectAsync(webSocketUri, _cancellationTokenSource.Token);
       await OnConnected(_cancellationTokenSource.Token);
 
-      // The keepalive lives and dies with this connection: it shares the connection's token, so
-      // stopping the provider or reconnecting ends it without separate bookkeeping. It is not awaited
-      // because ReceiveLoop is the connection's lifetime, and it swallows its own exceptions.
-      _ = KeepAliveAsync(_cancellationTokenSource.Token);
-
-      await ReceiveLoop();
+      // Join the keepalive before completing this connection's teardown.
+      var connectionCancellation = _cancellationTokenSource;
+      var keepAliveTask = KeepAliveAsync(connectionCancellation.Token);
+      try
+      {
+        await ReceiveLoop();
+      }
+      finally
+      {
+        connectionCancellation.Cancel();
+        await keepAliveTask;
+      }
     }
     catch (Exception ex)
     {
