@@ -96,7 +96,10 @@ sealed class FakeElegooServer : IAsyncDisposable
       {
         var result = await _socket.ReceiveAsync(new ArraySegment<byte>(buffer), _lifetime.Token);
         if (result.MessageType == WebSocketMessageType.Close)
+        {
+          await _socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "closing", _lifetime.Token);
           break;
+        }
 
         var text = Encoding.UTF8.GetString(buffer, 0, result.Count);
         if (TryReadCommand(text, out var command))
