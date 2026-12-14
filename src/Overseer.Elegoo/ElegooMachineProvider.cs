@@ -15,7 +15,7 @@ namespace Overseer.Elegoo;
 /// One instance per configured machine. All timers and sockets are torn down by
 /// <see cref="StopAsync"/>, and no exception is allowed to escape into the host.
 /// </summary>
-public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
+public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAliveInterval = null) : IMachineProvider
 {
   readonly IPluginLogger _log = log;
 
@@ -25,11 +25,20 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
   const int CancelCommand = 130;
   const int EnableCameraCommand = 386;
 
+  // How often the keepalive is sent while connected. Long enough that it is not noticeable traffic,
+  // short enough that an idle websocket is not reaped by the printer or an intermediary. The optional
+  // constructor override exists so a test can shorten the wait.
+  readonly TimeSpan _keepAliveInterval = keepAliveInterval ?? TimeSpan.FromSeconds(30);
+
   ElegooMachine? _machine;
   Timer? _timer;
   ClientWebSocket? _webSocket;
   CancellationTokenSource? _cancellationTokenSource;
   Task _connectionTask = Task.CompletedTask;
+
+  // ClientWebSocket allows only one outstanding SendAsync. The keepalive runs alongside control
+  // commands and the connect handshake, so every send goes through this gate.
+  readonly SemaphoreSlim _sendGate = new(1, 1);
 
   // Guards _connectionTask and the "a loop is already running" flag so a reconnect launched from the
   // timer cannot overwrite the task StopAsync needs to await.
@@ -107,20 +116,33 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
     _stopped = true;
     StopTimer();
 
-    _cancellationTokenSource?.Cancel();
-
+    // Attempt the close handshake before cancelling: cancelling an in-flight receive aborts the whole
+    // socket, after which a graceful close is impossible. Bounded so an unresponsive printer cannot
+    // stall a monitoring restart, and a failure is not actionable during shutdown.
     if (_webSocket is { State: WebSocketState.Open or WebSocketState.CloseReceived })
     {
       try
       {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Stopping", timeout.Token);
+        // CloseAsync is a send, and ClientWebSocket allows only one outstanding send, so it shares
+        // the gate the keepalive and control commands use.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await _sendGate.WaitAsync(timeout.Token);
+        try
+        {
+          await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Stopping", timeout.Token);
+        }
+        finally
+        {
+          _sendGate.Release();
+        }
       }
       catch (Exception ex)
       {
-        _log.Error("Failed to gracefully close WebSocket", ex);
+        _log.Debug($"Elegoo WebSocket did not close gracefully: {ex.Message}");
       }
     }
+
+    _cancellationTokenSource?.Cancel();
 
     // Await the connection/receive loop before releasing its resources. Otherwise a publication still
     // suspended on the sink survives shutdown, keeps the connection semaphore held, and blocks the
@@ -246,17 +268,67 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
 
       await _webSocket.ConnectAsync(webSocketUri, _cancellationTokenSource.Token);
       await OnConnected(_cancellationTokenSource.Token);
-      await ReceiveLoop();
+
+      // Join the keepalive before completing this connection's teardown.
+      var connectionCancellation = _cancellationTokenSource;
+      var keepAliveTask = KeepAliveAsync(connectionCancellation.Token);
+      try
+      {
+        await ReceiveLoop();
+      }
+      finally
+      {
+        connectionCancellation.Cancel();
+        await keepAliveTask;
+      }
     }
     catch (Exception ex)
     {
       _webSocket?.Dispose();
       _webSocket = null;
-      _log.Error("WebSocket connection failed", ex);
+
+      // Stopping or reconnecting cancels the token mid-receive, which surfaces here as a cancellation.
+      // That is an expected teardown rather than a connection failure, so it must not be logged as an
+      // error with a stack trace.
+      if (!_stopped)
+        _log.Error("WebSocket connection failed", ex);
     }
     finally
     {
       _connectionSemaphore.Release();
+    }
+  }
+
+  /// <summary>
+  /// Periodically pings the printer while connected.
+  ///
+  /// Without traffic on an idle socket, a connection that dies silently (printer reboot, dropped
+  /// Wi-Fi, an intermediary reaping the flow) is not noticed until the next status change, because
+  /// <see cref="ClientWebSocket"/> has no keepalive configured here. A failed send leaves the socket
+  /// in a non-Open state, which the receive loop and the reconnect timer then handle as usual.
+  /// </summary>
+  async Task KeepAliveAsync(CancellationToken cancellationToken)
+  {
+    try
+    {
+      using var timer = new PeriodicTimer(_keepAliveInterval);
+      while (await timer.WaitForNextTickAsync(cancellationToken))
+      {
+        if (_webSocket is not { State: WebSocketState.Open })
+          return;
+
+        await SendCommand(PingCommand, cancellationToken);
+      }
+    }
+    catch (OperationCanceledException)
+    {
+      // Normal teardown of the connection.
+    }
+    catch (Exception ex)
+    {
+      // A send that failed because the socket went away is handled by the receive loop and the
+      // reconnect timer; logging it here would only duplicate what they report.
+      _log.Debug($"Elegoo keepalive stopped: {ex.Message}");
     }
   }
 
@@ -417,13 +489,24 @@ public sealed class ElegooMachineProvider(IPluginLogger log) : IMachineProvider
 
     try
     {
-      var messageText = JsonSerializer.Serialize(message);
-      var buffer = Encoding.UTF8.GetBytes(messageText);
-      await webSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, cancellationToken);
+      await _sendGate.WaitAsync(cancellationToken);
+      try
+      {
+        var messageText = JsonSerializer.Serialize(message);
+        var buffer = Encoding.UTF8.GetBytes(messageText);
+        await webSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, cancellationToken);
+      }
+      finally
+      {
+        _sendGate.Release();
+      }
     }
     catch (Exception ex)
     {
-      _log.Error($"Failed to send message: {message}", ex);
+      // A send racing a deliberate stop fails for a known reason; the keepalive in particular is
+      // expected to lose its race against teardown sometimes.
+      if (!_stopped)
+        _log.Error($"Failed to send message: {message}", ex);
     }
   }
 }
