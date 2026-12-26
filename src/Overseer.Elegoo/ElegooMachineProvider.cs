@@ -45,43 +45,66 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
   readonly object _connectionLock = new();
   bool _connectionRunning;
   IMachineStatusSink? _sink;
-  MachineStatus? _lastStatus;
-  DateTime? _lastStatusUpdate;
-  bool _republishPending;
-  readonly object _statusLock = new();
+
+  // Owns deduplication, delivery order, and retry. Publishing straight to the sink from the receive
+  // loop, the timer, and the disconnect path could not be made safe: a publication suspended on the sink
+  // resumed after PublishOfflineAsync and left the host showing a disconnected printer as online.
+  MachineStatusPublisher? _publisher;
+
+  // Cancelled by StopAsync only. Deliberately separate from the connection token, which is cancelled on
+  // every disconnect: publications need a token that shutdown honours, or a sink applying backpressure
+  // would keep Connect, StopAsync, and every restart waiting.
+  CancellationTokenSource? _lifetimeCts;
+  CancellationToken LifetimeToken => _lifetimeCts?.Token ?? CancellationToken.None;
+
   readonly SemaphoreSlim _connectionSemaphore = new(1, 1);
   bool _stopped = true;
 
   public string MachineType => "Elegoo";
 
-  public ValueTask PauseJobAsync(CancellationToken cancellationToken = default) => new(SendCommand(PauseCommand, cancellationToken));
+  public ValueTask PauseJobAsync(CancellationToken cancellationToken = default) => new(SendControlCommand(PauseCommand, cancellationToken));
 
-  public ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) => new(SendCommand(ResumeCommand, cancellationToken));
+  public ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) => new(SendControlCommand(ResumeCommand, cancellationToken));
 
-  public ValueTask CancelJobAsync(CancellationToken cancellationToken = default) => new(SendCommand(CancelCommand, cancellationToken));
+  public ValueTask CancelJobAsync(CancellationToken cancellationToken = default) => new(SendControlCommand(CancelCommand, cancellationToken));
 
-  public ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
+  public async ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
     ArgumentNullException.ThrowIfNull(machine);
     ArgumentNullException.ThrowIfNull(sink);
 
+    await StopAsync(cancellationToken);
+    cancellationToken.ThrowIfCancellationRequested();
+
     _machine = machine as ElegooMachine ?? new ElegooMachine(machine);
     _sink = sink;
 
+    _lifetimeCts?.Cancel();
+    _lifetimeCts?.Dispose();
+    _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+    // Fresh publisher per session so a restart does not suppress its first status as a duplicate of the
+    // previous session's last one. The lazy selector drops a publication racing teardown, but on its own
+    // it cannot retire this publisher: StartAsync overwrites _sink and clears _stopped, so a callback
+    // dispatched before StopAsync would resolve the *new* session's sink and deliver stale state into a
+    // live machine. The session token makes this publisher permanently dead once its session is cancelled.
+    var publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, LifetimeToken, machine.Id, _log);
+    _publisher = publisher;
+
     StopTimer();
     _timer = new Timer(intervalMs) { AutoReset = true };
-    _timer.Elapsed += OnTimerElapsed;
+    // Bind the tick to this session's publisher rather than letting it read the field when it runs: a
+    // tick already in flight when StopAsync returns would otherwise act on the replacement session.
+    _timer.Elapsed += (_, _) => OnTimerElapsed(publisher);
     _timer.Start();
 
     _stopped = false;
-    StartConnection();
-
-    return ValueTask.CompletedTask;
+    StartConnection(publisher);
   }
 
   // Launches a connection loop and records it, so StopAsync can await whichever loop is currently
   // active rather than only the one started by StartAsync.
-  void StartConnection()
+  void StartConnection(MachineStatusPublisher publisher)
   {
     lock (_connectionLock)
     {
@@ -89,15 +112,15 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
         return;
 
       _connectionRunning = true;
-      _connectionTask = ConnectionAsync();
+      _connectionTask = ConnectionAsync(publisher);
     }
   }
 
-  async Task ConnectionAsync()
+  async Task ConnectionAsync(MachineStatusPublisher publisher)
   {
     try
     {
-      await Connect();
+      await Connect(publisher);
     }
     finally
     {
@@ -142,6 +165,10 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
       }
     }
 
+    // Cancel both tokens before awaiting the loop: the connection token ends the receive loop, and the
+    // lifetime token releases any publication the loop is suspended on. Without the latter, a sink
+    // applying backpressure would keep StopAsync waiting forever.
+    _lifetimeCts?.Cancel();
     _cancellationTokenSource?.Cancel();
 
     // Await the connection/receive loop before releasing its resources. Otherwise a publication still
@@ -172,11 +199,29 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
       }
     }
 
+    // Belt and braces: drain anything a publication started outside the loop left behind before the sink
+    // is dropped. Bounded, because a sink that ignores cancellation must not stall a monitoring restart.
+    if (_publisher is not null)
+    {
+      using var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+      try
+      {
+        await _publisher.DrainAsync(drainTimeout.Token);
+      }
+      catch (OperationCanceledException)
+      {
+        _log.Warn("Timed out waiting for Elegoo status publications to finish");
+      }
+    }
+
     _webSocket?.Dispose();
     _webSocket = null;
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = null;
+    _publisher = null;
     _sink = null;
+    _lifetimeCts?.Dispose();
+    _lifetimeCts = null;
   }
 
   public async ValueTask DisposeAsync() => await StopAsync();
@@ -186,53 +231,45 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
     if (_timer is null)
       return;
 
-    _timer.Elapsed -= OnTimerElapsed;
+    // Disposing is enough to stop the callback: the handler is a closure over this session's publisher,
+    // so there is no method group to subtract, and a disposed timer raises no further ticks.
     _timer.Dispose();
     _timer = null;
   }
 
-  async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
+  async void OnTimerElapsed(MachineStatusPublisher publisher)
   {
     try
     {
-      bool shouldResend = false;
-      MachineStatus? statusToResend = null;
+      // A tick that lands after this session was retired must not act on whatever session replaced it.
+      if (publisher.IsSessionDead)
+        return;
 
-      lock (_statusLock)
+      var isConnected = _webSocket is { State: WebSocketState.Open };
+
+      // Retry a status the sink never accepted, regardless of socket state. A failed Offline is exactly
+      // the case where no newer status will arrive on its own, so without this the host keeps showing
+      // the printer as online for the whole outage.
+      if (publisher.NeedsRetry)
       {
-        if (_lastStatus != null)
-        {
-          // Re-emit while the last status is still current, and always retry a publication that
-          // failed, so a transient sink error does not silently drop the machine's state forever.
-          var current =
-            _lastStatusUpdate.HasValue
-            && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds <= (_timer?.Interval ?? 0);
-
-          if (_republishPending || current)
-          {
-            shouldResend = true;
-            statusToResend = _lastStatus;
-          }
-        }
+        await publisher.RepublishAsync(LifetimeToken);
       }
-
-      if (shouldResend && statusToResend != null)
+      else if (isConnected
+        && publisher.LastPublished is { State: not MachineState.Offline }
+        // Paced from the last status the sink actually accepted, not from the last frame received.
+        // PublishAsync suppresses a status equal to the last one delivered, so a printer sending
+        // identical frames faster than the interval would keep postponing the refresh forever and
+        // the host would stop receiving updates for a live connection.
+        && QuietLongEnough(publisher))
       {
-        var token = _cancellationTokenSource?.Token ?? CancellationToken.None;
-        var published = await PublishAsync(statusToResend, token);
-
-        lock (_statusLock)
-        {
-          // Only clear the retry flag if this snapshot is still the current one. A slow publication of
-          // an older status must not mark a newer, still-unpublished status as delivered.
-          if (published && ReferenceEquals(statusToResend, _lastStatus))
-            _republishPending = false;
-        }
+        // Periodically re-emit while connected, as the polling contract requires for real-time
+        // providers. Refresh bypasses duplicate suppression, which would otherwise drop it.
+        await publisher.RefreshAsync(LifetimeToken);
       }
 
       if (_webSocket == null || _webSocket.State != WebSocketState.Open)
       {
-        StartConnection();
+        StartConnection(publisher);
       }
     }
     catch (Exception ex)
@@ -243,7 +280,18 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
     }
   }
 
-  async Task Connect()
+  /// <summary>
+  /// True when nothing has reached the sink for a full polling interval, so a keep-alive is due.
+  /// Never delivered counts as quiet: the first status must go out immediately.
+  ///
+  /// Paced from the monotonic <see cref="MachineStatusPublisher.TimeSinceLastDelivery"/> so a backward
+  /// clock adjustment cannot stall the keep-alive and make a connected idle machine look offline.
+  /// </summary>
+  bool QuietLongEnough(MachineStatusPublisher publisher) =>
+    publisher.TimeSinceLastDelivery is not { } elapsed
+      || elapsed >= TimeSpan.FromMilliseconds(_timer?.Interval ?? 0);
+
+  async Task Connect(MachineStatusPublisher publisher)
   {
     if (_machine is null || _stopped)
       return;
@@ -274,13 +322,16 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
       var keepAliveTask = KeepAliveAsync(connectionCancellation.Token);
       try
       {
-        await ReceiveLoop();
+        await ReceiveLoop(publisher);
       }
       finally
       {
         connectionCancellation.Cancel();
         await keepAliveTask;
       }
+
+      if (!_stopped)
+        await PublishOfflineAsync(publisher);
     }
     catch (Exception ex)
     {
@@ -291,12 +342,38 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
       // That is an expected teardown rather than a connection failure, so it must not be logged as an
       // error with a stack trace.
       if (!_stopped)
+      {
         _log.Error("WebSocket connection failed", ex);
+        await PublishOfflineAsync(publisher);
+      }
     }
     finally
     {
       _connectionSemaphore.Release();
     }
+  }
+
+  async Task PublishOfflineAsync(MachineStatusPublisher publisher)
+  {
+    // A disconnect callback delayed until after a restart belongs to a retired session; the printer has
+    // already reconnected under a new publisher, so emitting Offline here would be wrong.
+    if (_machine is null || publisher.IsSessionDead)
+      return;
+
+    // Drain first so a status captured before the disconnect cannot be delivered after Offline. Bounded,
+    // because this runs from the connection loop and a stuck sink must not wedge teardown.
+    using (var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+    {
+      try
+      {
+        await publisher.DrainAsync(drainTimeout.Token);
+      }
+      catch (OperationCanceledException)
+      {
+      }
+    }
+
+    await publisher.PublishOfflineAsync(LifetimeToken);
   }
 
   /// <summary>
@@ -338,7 +415,7 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
     await SendMessage(BuildMessage(EnableCameraCommand, new { Enable = 1 }), cancellationToken);
   }
 
-  async Task ReceiveLoop()
+  async Task ReceiveLoop(MachineStatusPublisher publisher)
   {
     while (_cancellationTokenSource?.IsCancellationRequested == false)
     {
@@ -352,16 +429,16 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
       {
         receiveResult = await _webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), _cancellationTokenSource.Token);
         if (receiveResult.MessageType == WebSocketMessageType.Close)
-          break;
+          return;
         ms.Write(buffer, 0, receiveResult.Count);
       } while (!receiveResult.EndOfMessage);
 
       var messageText = Encoding.UTF8.GetString(ms.ToArray());
-      await HandleIncomingMessage(messageText);
+      await HandleIncomingMessage(messageText, publisher);
     }
   }
 
-  async Task HandleIncomingMessage(string messageText)
+  async Task HandleIncomingMessage(string messageText, MachineStatusPublisher publisher)
   {
     if (string.IsNullOrWhiteSpace(messageText))
       return;
@@ -425,46 +502,16 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
       };
     }
 
-    lock (_statusLock)
-    {
-      if (_lastStatus is not null && _lastStatus.Equals(status))
-        return;
-
-      _lastStatusUpdate = DateTime.UtcNow;
-      _lastStatus = status;
-      _republishPending = true;
-    }
-
-    var token = _cancellationTokenSource?.Token ?? CancellationToken.None;
-    var published = await PublishAsync(status, token);
-
-    lock (_statusLock)
-    {
-      if (published && ReferenceEquals(status, _lastStatus))
-        _republishPending = false;
-    }
-  }
-
-  async Task<bool> PublishAsync(MachineStatus status, CancellationToken cancellationToken)
-  {
-    var sink = _sink;
-    if (sink is null)
-      return false;
-
-    try
-    {
-      await sink.PublishAsync(status, cancellationToken);
-      return true;
-    }
-    catch when (!cancellationToken.IsCancellationRequested)
-    {
-      // A failed publish must not break the receive loop; the timer retries until it lands.
-      return false;
-    }
+    // Lifetime token, not the connection's: the connection token is cancelled on every disconnect, which
+    // would abandon a status that still needs delivering, and would not help shutdown at all.
+    await publisher.PublishAsync(status, LifetimeToken);
   }
 
   Task SendCommand(int command, CancellationToken cancellationToken) =>
-    SendMessage(BuildMessage(command, Array.Empty<object>()), cancellationToken);
+    SendMessage(BuildMessage(command, Array.Empty<object>()), cancellationToken, throwOnFailure: false);
+
+  Task SendControlCommand(int command, CancellationToken cancellationToken) =>
+    SendMessage(BuildMessage(command, Array.Empty<object>()), cancellationToken, throwOnFailure: true);
 
   static object BuildMessage(int command, object data) =>
     new
@@ -481,11 +528,15 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
       },
     };
 
-  async Task SendMessage(object message, CancellationToken cancellationToken)
+  async Task SendMessage(object message, CancellationToken cancellationToken, bool throwOnFailure = false)
   {
     var webSocket = _webSocket;
-    if (webSocket == null)
+    if (webSocket is not { State: WebSocketState.Open })
+    {
+      if (throwOnFailure)
+        throw new InvalidOperationException($"{MachineType} is not connected; command was not sent.");
       return;
+    }
 
     try
     {
@@ -501,12 +552,19 @@ public sealed class ElegooMachineProvider(IPluginLogger log, TimeSpan? keepAlive
         _sendGate.Release();
       }
     }
+    catch (OperationCanceledException) when (throwOnFailure)
+    {
+      throw;
+    }
     catch (Exception ex)
     {
       // A send racing a deliberate stop fails for a known reason; the keepalive in particular is
       // expected to lose its race against teardown sometimes.
       if (!_stopped)
         _log.Error($"Failed to send message: {message}", ex);
+
+      if (throwOnFailure)
+        throw new InvalidOperationException($"Failed to send command to {MachineType}.", ex);
     }
   }
 }
